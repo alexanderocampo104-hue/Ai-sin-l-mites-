@@ -28,7 +28,7 @@ android {
 dependencies {
     // IA local en el teléfono: sin API, sin Firebase, sin internet.
     // Conviene fijar la última versión concreta de Google Maven en vez de latest.release.
-    implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.0")
 
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.material3:material3")
