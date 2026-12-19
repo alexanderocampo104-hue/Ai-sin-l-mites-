@@ -1,6 +1,5 @@
 package com.example.aisinlimites
 
-import android.graphics.BitmapFactory
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,7 +14,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -61,11 +62,7 @@ fun Pantalla(vm: EditorViewModel = viewModel()) {
     val selectorFoto = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        uri?.let {
-            context.contentResolver.openInputStream(it)?.use { s ->
-                BitmapFactory.decodeStream(s)?.let(vm::cargarFoto)
-            }
-        }
+        uri?.let { Fotos.cargar(context, it)?.let(vm::cargarFoto) }
     }
 
     val selectorModelo = rememberLauncherForActivityResult(
@@ -73,7 +70,8 @@ fun Pantalla(vm: EditorViewModel = viewModel()) {
     ) { uri -> uri?.let(vm::importarModelo) }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxSize().systemBarsPadding().imePadding()
+            .verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // ---------- Ajustes: modo y API ----------

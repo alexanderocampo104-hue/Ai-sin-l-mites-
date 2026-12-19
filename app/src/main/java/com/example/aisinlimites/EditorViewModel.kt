@@ -40,7 +40,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     val puedeDeshacer = MutableStateFlow(false)
 
     private val pila = ArrayDeque<Bitmap>()
-    private var imagenPendiente = false   // el modelo local aún no ha visto la versión actual
+    @Volatile private var imagenPendiente = false   // el modelo local aún no ha visto la versión actual
 
     private val archivoModelo get() = File(getApplication<Application>().filesDir, "modelo.litertlm")
 
@@ -56,8 +56,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun guardarConfig(c: ConfigApi) {
-        Ajustes.guardar(getApplication(), c)
-        configApi.value = c
+        // Se limpia aquí también: lo guardado y lo que se usa ahora deben ser idénticos.
+        val limpia = c.copy(url = c.url.trim(), modelo = c.modelo.trim(), clave = c.clave.trim())
+        Ajustes.guardar(getApplication(), limpia)
+        configApi.value = limpia
         respuesta.value = "Ajustes guardados."
     }
 
@@ -69,8 +71,15 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             estado.value = "Copiando el modelo (puede tardar unos minutos)…"
             try {
                 withContext(Dispatchers.IO) {
-                    getApplication<Application>().contentResolver.openInputStream(uri)!!.use { entrada ->
-                        archivoModelo.outputStream().use { salida -> entrada.copyTo(salida) }
+                    cerrarMotor()  // el archivo no puede estar en uso mientras se reemplaza
+                    val dir = getApplication<Application>().filesDir
+                    val temporal = File(dir, "modelo.tmp")
+                    val entrada = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("No se pudo abrir el archivo elegido.")
+                    entrada.use { e -> temporal.outputStream().use { s -> e.copyTo(s) } }
+                    if (!temporal.renameTo(archivoModelo)) {
+                        temporal.copyTo(archivoModelo, overwrite = true)
+                        temporal.delete()
                     }
                 }
                 iniciarMotor()
@@ -82,20 +91,43 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun cerrarMotor() {
+        modeloListo.value = false
+        runCatching { conversation?.close() }
+        runCatching { engine?.close() }
+        conversation = null
+        engine = null
+    }
+
+    private fun crearMotor(vision: Backend): Engine {
+        val config = EngineConfig(
+            modelPath = archivoModelo.absolutePath,
+            backend = Backend.CPU(),
+            visionBackend = vision,
+            cacheDir = getApplication<Application>().cacheDir.path
+        )
+        val e = Engine(config)
+        try {
+            e.initialize()
+        } catch (ex: Exception) {
+            runCatching { e.close() }
+            throw ex
+        }
+        return e
+    }
+
     private suspend fun iniciarMotor() {
         ocupado.value = true
         estado.value = "Cargando el modelo…"
         try {
             withContext(Dispatchers.IO) {
-                conversation?.close(); engine?.close()
-                val config = EngineConfig(
-                    modelPath = archivoModelo.absolutePath,
-                    backend = Backend.CPU(),
-                    visionBackend = Backend.GPU(),  // si falla en tu equipo, prueba Backend.CPU()
-                    cacheDir = getApplication<Application>().cacheDir.path
-                )
-                val e = Engine(config)
-                e.initialize()
+                cerrarMotor()
+                // La visión va en GPU; si ese equipo no la soporta, se reintenta en CPU.
+                val e = try {
+                    crearMotor(Backend.GPU())
+                } catch (ex: Exception) {
+                    crearMotor(Backend.CPU())
+                }
                 engine = e
                 conversation = e.createConversation(
                     ConversationConfig(
@@ -119,7 +151,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- Foto y ediciones ----------
 
     fun cargarFoto(bitmap: Bitmap) {
-        pila.clear(); puedeDeshacer.value = false
+        synchronized(pila) { pila.clear() }
+        puedeDeshacer.value = false
         imagen.value = bitmap
         imagenPendiente = true
     }
@@ -127,19 +160,30 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun editar(transformar: (Bitmap) -> Bitmap) {
         val actual = imagen.value ?: return
         viewModelScope.launch(Dispatchers.Default) {
-            val nueva = transformar(actual)
-            pila.addLast(actual)
-            if (pila.size > 10) pila.removeFirst()
-            imagen.value = nueva
-            puedeDeshacer.value = true
-            imagenPendiente = true
+            try {
+                val nueva = transformar(actual)
+                synchronized(pila) {
+                    pila.addLast(actual)
+                    if (pila.size > 5) pila.removeFirst()
+                    puedeDeshacer.value = true
+                }
+                imagen.value = nueva
+                imagenPendiente = true
+            } catch (e: OutOfMemoryError) {
+                respuesta.value = "La foto es demasiado grande para esta edición."
+            } catch (e: Exception) {
+                respuesta.value = "No se pudo aplicar la edición: ${e.message}"
+            }
         }
     }
 
     fun deshacer() {
-        val anterior = pila.removeLastOrNull() ?: return
+        val anterior = synchronized(pila) {
+            val a = pila.removeLastOrNull()
+            puedeDeshacer.value = pila.isNotEmpty()
+            a
+        } ?: return
         imagen.value = anterior
-        puedeDeshacer.value = pila.isNotEmpty()
         imagenPendiente = true
     }
 
@@ -171,17 +215,19 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val partes = mutableListOf<Content>()
                 val img = imagen.value
+                var enviaImagen = false
                 if (img != null && imagenPendiente) {
                     val f = File(getApplication<Application>().cacheDir, "actual.png")
                     f.outputStream().use { img.compress(Bitmap.CompressFormat.PNG, 100, it) }
                     partes.add(Content.ImageFile(f.absolutePath))
-                    imagenPendiente = false
+                    enviaImagen = true
                 }
                 partes.add(Content.Text(texto))
 
-                conv.sendMessageAsync(Contents.of(partes)).collect { trozo ->
+                conv.sendMessageAsync(Contents.of(*partes.toTypedArray())).collect { trozo ->
                     respuesta.value += trozo.toString()
                 }
+                if (enviaImagen) imagenPendiente = false  // solo si la respuesta llegó bien
             } catch (e: Exception) {
                 respuesta.value = "Error: ${e.message}"
             } finally {
@@ -191,7 +237,6 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        conversation?.close()
-        engine?.close()
+        cerrarMotor()
     }
 }
